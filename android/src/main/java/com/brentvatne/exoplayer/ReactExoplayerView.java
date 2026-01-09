@@ -140,6 +140,7 @@ import java.net.CookieHandler;
 import java.net.CookieManager;
 import java.net.CookiePolicy;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -558,26 +559,45 @@ public class ReactExoplayerView extends FrameLayout implements
     private class RNVLoadControl extends DefaultLoadControl {
         private final int availableHeapInBytes;
         private final Runtime runtime;
+        private final DefaultAllocator allocatorRef;
         public RNVLoadControl(DefaultAllocator allocator, BufferConfig config) {
-            super(allocator,
+            // media3 1.9.x adds extra constructor parameters; mirror legacy behavior by duplicating
+            // values for local playback and disabling per-player overrides.
+            super(
+                    allocator,
                     config.getMinBufferMs() != BufferConfig.Companion.getBufferConfigPropUnsetInt()
                             ? config.getMinBufferMs()
                             : DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
+                    config.getMinBufferMs() != BufferConfig.Companion.getBufferConfigPropUnsetInt()
+                            ? config.getMinBufferMs()
+                            : DefaultLoadControl.DEFAULT_MIN_BUFFER_MS, // minBufferForLocalPlaybackMs
                     config.getMaxBufferMs() != BufferConfig.Companion.getBufferConfigPropUnsetInt()
                             ? config.getMaxBufferMs()
                             : DefaultLoadControl.DEFAULT_MAX_BUFFER_MS,
+                    config.getMaxBufferMs() != BufferConfig.Companion.getBufferConfigPropUnsetInt()
+                            ? config.getMaxBufferMs()
+                            : DefaultLoadControl.DEFAULT_MAX_BUFFER_MS, // maxBufferForLocalPlaybackMs
                     config.getBufferForPlaybackMs() != BufferConfig.Companion.getBufferConfigPropUnsetInt()
                             ? config.getBufferForPlaybackMs()
-                            : DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS ,
+                            : DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS,
+                    config.getBufferForPlaybackMs() != BufferConfig.Companion.getBufferConfigPropUnsetInt()
+                            ? config.getBufferForPlaybackMs()
+                            : DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS, // bufferForPlaybackForLocalPlaybackMs
                     config.getBufferForPlaybackAfterRebufferMs() != BufferConfig.Companion.getBufferConfigPropUnsetInt()
                             ? config.getBufferForPlaybackAfterRebufferMs()
                             : DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
+                    config.getBufferForPlaybackAfterRebufferMs() != BufferConfig.Companion.getBufferConfigPropUnsetInt()
+                            ? config.getBufferForPlaybackAfterRebufferMs()
+                            : DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS, // bufferForPlaybackAfterRebufferForLocalPlaybackMs
                     -1,
-                    true,
+                    true, // prioritizeTimeOverSizeThresholds
+                    true, // prioritizeTimeOverSizeThresholdsForLocalPlayback
                     config.getBackBufferDurationMs() != BufferConfig.Companion.getBufferConfigPropUnsetInt()
                             ? config.getBackBufferDurationMs()
                             : DefaultLoadControl.DEFAULT_BACK_BUFFER_DURATION_MS,
-                    DefaultLoadControl.DEFAULT_RETAIN_BACK_BUFFER_FROM_KEYFRAME);
+                    DefaultLoadControl.DEFAULT_RETAIN_BACK_BUFFER_FROM_KEYFRAME,
+                    Collections.<String, Integer>emptyMap());
+            this.allocatorRef = allocator;
             runtime = Runtime.getRuntime();
             ActivityManager activityManager = (ActivityManager) themedReactContext.getSystemService(ThemedReactContext.ACTIVITY_SERVICE);
             double maxHeap = config.getMaxHeapAllocationPercent() != BufferConfig.Companion.getBufferConfigPropUnsetDouble()
@@ -588,35 +608,40 @@ public class ReactExoplayerView extends FrameLayout implements
 
         @Override
         public boolean shouldContinueLoading(long playbackPositionUs, long bufferedDurationUs, float playbackSpeed) {
+            boolean result;
             if (bufferingStrategy == BufferingStrategy.BufferingStrategyEnum.DisableBuffering) {
-                return false;
+                result = false;
             } else if (bufferingStrategy == BufferingStrategy.BufferingStrategyEnum.DependingOnMemory) {
                 // The goal of this algorithm is to pause video loading (increasing the buffer)
                 // when available memory on device become low.
-                int loadedBytes = getAllocator().getTotalBytesAllocated();
+                int loadedBytes = allocatorRef.getTotalBytesAllocated();
                 boolean isHeapReached = availableHeapInBytes > 0 && loadedBytes >= availableHeapInBytes;
                 if (isHeapReached) {
-                    return false;
+                    result = false;
+                } else {
+                    long usedMemory = runtime.totalMemory() - runtime.freeMemory();
+                    long freeMemory = runtime.maxMemory() - usedMemory;
+                    double minBufferMemoryReservePercent = source.getBufferConfig().getMinBufferMemoryReservePercent() != BufferConfig.Companion.getBufferConfigPropUnsetDouble()
+                            ? source.getBufferConfig().getMinBufferMemoryReservePercent()
+                            : ReactExoplayerView.DEFAULT_MIN_BUFFER_MEMORY_RESERVE;
+                    long reserveMemory = (long) minBufferMemoryReservePercent * runtime.maxMemory();
+                    long bufferedMs = bufferedDurationUs / (long) 1000;
+                    if (reserveMemory > freeMemory && bufferedMs > 2000) {
+                        // We don't have enough memory in reserve so we stop buffering to allow other components to use it instead
+                        result = false;
+                    } else if (runtime.freeMemory() == 0) {
+                        DebugLog.w(TAG, "Free memory reached 0, forcing garbage collection");
+                        runtime.gc();
+                        result = false;
+                    } else {
+                        result = super.shouldContinueLoading(playbackPositionUs, bufferedDurationUs, playbackSpeed);
+                    }
                 }
-                long usedMemory = runtime.totalMemory() - runtime.freeMemory();
-                long freeMemory = runtime.maxMemory() - usedMemory;
-                double minBufferMemoryReservePercent = source.getBufferConfig().getMinBufferMemoryReservePercent() != BufferConfig.Companion.getBufferConfigPropUnsetDouble()
-                        ? source.getBufferConfig().getMinBufferMemoryReservePercent()
-                        : ReactExoplayerView.DEFAULT_MIN_BUFFER_MEMORY_RESERVE;
-                long reserveMemory = (long) minBufferMemoryReservePercent * runtime.maxMemory();
-                long bufferedMs = bufferedDurationUs / (long) 1000;
-                if (reserveMemory > freeMemory && bufferedMs > 2000) {
-                    // We don't have enough memory in reserve so we stop buffering to allow other components to use it instead
-                    return false;
-                }
-                if (runtime.freeMemory() == 0) {
-                    DebugLog.w(TAG, "Free memory reached 0, forcing garbage collection");
-                    runtime.gc();
-                    return false;
-                }
+            } else {
+                // "default" case or normal case for "DependingOnMemory"
+                result = super.shouldContinueLoading(playbackPositionUs, bufferedDurationUs, playbackSpeed);
             }
-            // "default" case or normal case for "DependingOnMemory"
-            return super.shouldContinueLoading(playbackPositionUs, bufferedDurationUs, playbackSpeed);
+            return result;
         }
     }
 
@@ -1924,6 +1949,35 @@ public class ReactExoplayerView extends FrameLayout implements
 
         if (isPlaying) {
             isSeeking = false;
+        }
+    }
+
+    @Override
+    public void onPlaybackStateChanged(int playbackState) {
+        String stateString;
+        switch (playbackState) {
+            case Player.STATE_IDLE:
+                stateString = "STATE_IDLE";
+                eventEmitter.onVideoIdle.invoke();
+                break;
+            case Player.STATE_BUFFERING:
+                stateString = "STATE_BUFFERING";
+                eventEmitter.onVideoBuffer.invoke(true);
+                break;
+            case Player.STATE_READY:
+                stateString = "STATE_READY";
+                eventEmitter.onVideoBuffer.invoke(false);
+                eventEmitter.onReadyForDisplay.invoke();
+                startProgressHandler();
+                videoLoaded();
+                break;
+            case Player.STATE_ENDED:
+                stateString = "STATE_ENDED";
+                eventEmitter.onVideoEnd.invoke();
+                break;
+            default:
+                stateString = "UNKNOWN";
+                break;
         }
     }
 
